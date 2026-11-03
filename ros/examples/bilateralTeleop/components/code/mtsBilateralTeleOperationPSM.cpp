@@ -30,8 +30,10 @@ CMN_IMPLEMENT_SERVICES_DERIVED_ONEARG(mtsBilateralTeleOperationPSM,
                                       mtsTeleOperationPSM,
                                       mtsTaskPeriodicConstructorArg);
 
-void mtsBilateralTeleOperationPSM::ForceSource::Configure(mtsBilateralTeleOperationPSM* teleop, const Json::Value & jsonConfig) {
+void mtsBilateralTeleOperationPSM::ForceSource::Configure(mtsBilateralTeleOperationPSM* teleop, const Json::Value & jsonConfig,
+                                                            mtsFunctionRead* disturbance_error_state) {
     this->teleop = teleop;
+    this->disturbance_error_state = disturbance_error_state; // CONFIG7
 
     Json::Value value;
     value = jsonConfig["component"];
@@ -54,6 +56,13 @@ void mtsBilateralTeleOperationPSM::ForceSource::Configure(mtsBilateralTeleOperat
         body_cf_orientation_absolute = value.asBool();
     }
 
+    // CONFIG7: optional startup default; can still be flipped live via
+    // mtsBilateralTeleOperationPSM::set_force_estimation_source()
+    value = jsonConfig["use_disturbance_torque"];
+    if (!value.empty()) {
+        use_disturbance_torque = value.asBool();
+    }
+
     std::string required_interface_name = component_name + "_" + provided_interface_name + "_force_source";
     mtsInterfaceRequired* interface = teleop->AddInterfaceRequired(required_interface_name);
     if (interface) {
@@ -70,6 +79,18 @@ void mtsBilateralTeleOperationPSM::ForceSource::Configure(mtsBilateralTeleOperat
             }
             interface->AddFunction(setter_name, set_cf_orientation_absolute, MTS_OPTIONAL);
         }
+
+        // CONFIG7: "<prefix>/jacobian" on this same interface/connection,
+        // e.g. "body/measured_cf" -> "body/jacobian" (see
+        // mtsIntuitiveResearchKitArm's "body/jacobian" command) -- used by
+        // sample() below to map the disturbance-observer residual into a
+        // Cartesian force the same way measured_cf is normally computed
+        std::string jacobian_name = "jacobian";
+        auto slash = function_name.rfind('/');
+        if (slash != std::string::npos) {
+            jacobian_name = function_name.substr(0, slash) + "/jacobian";
+        }
+        interface->AddFunction(jacobian_name, jacobian, MTS_OPTIONAL);
     }
 }
 
@@ -80,6 +101,42 @@ void mtsBilateralTeleOperationPSM::ForceSource::sample()
         set_cf_orientation_absolute(true);
         m_orientation_absolute_applied = true;
     }
+
+    // ==================== CONFIG7 start ====================
+    // Disturbance-observer-based force estimate: pinv(Jacobian^T) *
+    // disturbance residual, in place of pinv(Jacobian^T) * raw effort
+    // (which is what measured_cf below normally returns, computed inside
+    // mtsIntuitiveResearchKitArm). See this class's "CONFIG7" comment
+    // block in the header for the rationale and known simplifications.
+    if (use_disturbance_torque && disturbance_error_state != nullptr
+        && disturbance_error_state->IsValid() && jacobian.IsValid()) {
+        jacobian(m_jacobian);
+        (*disturbance_error_state)(m_disturbance_js);
+
+        if (m_jacobian.cols() > 0
+            && m_disturbance_js.Valid() && m_disturbance_js.Effort().size() >= m_jacobian.cols()) {
+            vctDoubleMat jacobian_transpose(m_jacobian.cols(), m_jacobian.rows());
+            jacobian_transpose.Assign(m_jacobian.Transpose());
+            // re-Allocate every cycle rather than tracking whether the
+            // joint count changed -- this path is opt-in only (not the
+            // default), so the extra allocation isn't worth the bookkeeping
+            m_jacobian_transpose_pinverse_data.Allocate(jacobian_transpose);
+            nmrPInverse(jacobian_transpose, m_jacobian_transpose_pinverse_data);
+
+            vctDoubleVec wrench(6);
+            wrench.ProductOf(m_jacobian_transpose_pinverse_data.PInverse(),
+                              m_disturbance_js.Effort().Ref(m_jacobian.cols()));
+
+            m_measured_cf.Force().Assign(wrench);
+            m_measured_cf.SetValid(true);
+            m_measured_cf.SetTimestamp(m_disturbance_js.Timestamp());
+            return;
+        }
+    }
+    // ==================== CONFIG7 end (falls through to the default,
+    // raw-effort-based source below if disturbance-based estimation
+    // isn't enabled/available this cycle) ====================
+
     measured_cf(m_measured_cf);
 }
 
@@ -276,11 +333,16 @@ void mtsBilateralTeleOperationPSM::Init() {
     if (interface) {
         interface->AddFunction("configuration", m_psm_pid_configuration, MTS_OPTIONAL);
         interface->AddFunction("configure", m_psm_pid_configure, MTS_OPTIONAL);
+        // CONFIG7: same connection as "configuration" above, just another
+        // function bound to it -- see m_psm_pid_error_state
+        interface->AddFunction("error_state/measured_js", m_psm_pid_error_state, MTS_OPTIONAL);
     }
     interface = AddInterfaceRequired("MTM_PID");
     if (interface) {
         interface->AddFunction("configuration", m_mtm_pid_configuration, MTS_OPTIONAL);
         interface->AddFunction("configure", m_mtm_pid_configure, MTS_OPTIONAL);
+        // CONFIG7: see m_mtm_pid_error_state
+        interface->AddFunction("error_state/measured_js", m_mtm_pid_error_state, MTS_OPTIONAL);
     }
 
     mConfigurationStateTable->AddData(m_teleop_mode, "teleop_mode");
@@ -295,6 +357,9 @@ void mtsBilateralTeleOperationPSM::Init() {
                                         this, "set_psm_disturbance_observer", false);
         setting_interface->AddCommandWrite(&mtsBilateralTeleOperationPSM::set_mtm_disturbance_observer,
                                         this, "set_mtm_disturbance_observer", false);
+        // CONFIG7
+        setting_interface->AddCommandWrite(&mtsBilateralTeleOperationPSM::set_force_estimation_source,
+                                        this, "set_force_estimation_source", false);
     }
 }
 
@@ -306,14 +371,17 @@ void mtsBilateralTeleOperationPSM::Configure(const Json::Value & jsonConfig)
     jsonValue = jsonConfig["psm_force_source"];
     if (!jsonValue.empty()) {
         auto source = std::make_unique<ForceSource>();
-        source->Configure(this, jsonValue);
+        // CONFIG7: &m_psm_pid_error_state wires up the disturbance-observer
+        // force-estimation alternative -- see ForceSource::Configure()
+        source->Configure(this, jsonValue, &m_psm_pid_error_state);
         mArmPSM.add_force_source(std::move(source));
     }
 
     jsonValue = jsonConfig["mtm_force_source"];
     if (!jsonValue.empty()) {
         auto source = std::make_unique<ForceSource>();
-        source->Configure(this, jsonValue);
+        // CONFIG7
+        source->Configure(this, jsonValue, &m_mtm_pid_error_state);
         mArmMTM.add_force_source(std::move(source));
     }
 
@@ -406,6 +474,10 @@ void mtsBilateralTeleOperationPSM::print_configuration_summary(void) const
     print_disturbance_observer_status(std::cout, m_psm_pid_configuration);
     std::cout << "    MTM: ";
     print_disturbance_observer_status(std::cout, m_mtm_pid_configuration);
+    // CONFIG7
+    std::cout << "  force_estimation_source:\n"
+              << "    PSM: " << (mArmPSM.is_using_disturbance_torque() ? "disturbance_observer" : "raw_effort") << "\n"
+              << "    MTM: " << (mArmMTM.is_using_disturbance_torque() ? "disturbance_observer" : "raw_effort") << "\n";
     std::cout << "======================================================" << std::endl;
 }
 
@@ -445,6 +517,16 @@ void mtsBilateralTeleOperationPSM::set_psm_disturbance_observer(const bool & ena
 void mtsBilateralTeleOperationPSM::set_mtm_disturbance_observer(const bool & enable)
 {
     set_disturbance_observer(enable, m_mtm_pid_configuration, m_mtm_pid_configure, "mtm");
+}
+
+// CONFIG7
+void mtsBilateralTeleOperationPSM::set_force_estimation_source(const bool & use_disturbance_torque)
+{
+    mArmPSM.set_force_estimation_source(use_disturbance_torque);
+    mArmMTM.set_force_estimation_source(use_disturbance_torque);
+
+    // see print_configuration_summary()
+    print_configuration_summary();
 }
 
 void mtsBilateralTeleOperationPSM::set_teleop_mode(const std::string & mode)

@@ -28,6 +28,12 @@ http://www.cisst.org/cisst/license.txt.
 #include <cisstParameterTypes/prmStateCartesian.h>
 #include <cisstParameterTypes/prmStateJoint.h>
 
+// CONFIG7: Jacobian/wrench types + pseudo-inverse, for ForceSource's
+// disturbance-observer-based force estimation (see its declaration below)
+#include <cisstVector/vctDynamicMatrixTypes.h>
+#include <cisstVector/vctDynamicVectorTypes.h>
+#include <cisstNumerical/nmrPInverse.h>
+
 #include <memory>
 
 #include <sawControllers/mtsPIDConfiguration.h>
@@ -58,7 +64,14 @@ public:
 protected:
     class ForceSource {
     public:
-        void Configure(mtsBilateralTeleOperationPSM* teleop, const Json::Value & jsonConfig);
+        // CONFIG7: disturbance_error_state is owned by the enclosing
+        // teleop (m_psm_pid_error_state/m_mtm_pid_error_state below) --
+        // passed in here (rather than looked up by this ForceSource) since
+        // ForceSource doesn't otherwise know which arm it belongs to. May
+        // be nullptr (e.g. if PID_config isn't wired in the manager JSON);
+        // sample() falls back to the raw measured_cf source in that case.
+        void Configure(mtsBilateralTeleOperationPSM* teleop, const Json::Value & jsonConfig,
+                        mtsFunctionRead* disturbance_error_state = nullptr);
 
         // samples measured_cf, applying set_cf_orientation_absolute (if
         // configured) the first time it becomes valid
@@ -74,6 +87,39 @@ protected:
         bool body_cf_orientation_absolute = false;
         mtsFunctionWrite set_cf_orientation_absolute;
         bool m_orientation_absolute_applied = false;
+
+        // ==================== CONFIG7 start ====================
+        // Alternate force estimate: instead of raw measured joint effort
+        // (what measured_cf above returns, computed inside
+        // mtsIntuitiveResearchKitArm as pinv(Jacobian^T) * measured
+        // effort), use each joint's disturbance-observer residual
+        // ("error_state/measured_js" on PID's "Controller" interface --
+        // see mtsPID.cpp's disturbance_state/disturbance computation)
+        // instead, mapped through the exact same pinv(Jacobian^T). This is
+        // the standard DOB-based reaction-torque/force estimate: the
+        // residual approximates external/contact torque better than raw
+        // effort, which also contains everything needed to produce the
+        // commanded motion itself.
+        //
+        // Toggle at runtime via
+        // mtsBilateralTeleOperationPSM::set_force_estimation_source() (same
+        // ergonomics as set_teleop_mode -- no restart needed), or set a
+        // startup default via this force source's "use_disturbance_torque"
+        // JSON field.
+        //
+        // Known simplification vs. body/measured_cf: does NOT apply
+        // mtsIntuitiveResearchKitArm's ActuatorToJointEffort coupling
+        // transform (not accessible from here), so this is only exact for
+        // joints without wrist coupling. Good enough for an A/B
+        // force-estimation comparison; not meant to replace
+        // body/measured_cf as the system-of-record.
+        bool use_disturbance_torque = false;
+        mtsFunctionRead jacobian;                           // this source's own "<prefix>/jacobian"
+        mtsFunctionRead* disturbance_error_state = nullptr; // see Configure() above
+        vctDoubleMat m_jacobian;
+        prmStateJoint m_disturbance_js;
+        nmrPInverseDynamicData m_jacobian_transpose_pinverse_data;
+        // ==================== CONFIG7 end ====================
 
         mtsBilateralTeleOperationPSM* teleop;
         std::string component_name;
@@ -101,6 +147,20 @@ protected:
 
         virtual prmStateCartesian state();
         virtual void servo(prmStateCartesian goal);
+
+        // CONFIG7: forwards to this arm's own force_source (no-op if one
+        // wasn't configured) -- see
+        // mtsBilateralTeleOperationPSM::set_force_estimation_source()
+        void set_force_estimation_source(bool use_disturbance_torque)
+        {
+            if (force_source) {
+                force_source->use_disturbance_torque = use_disturbance_torque;
+            }
+        }
+        bool is_using_disturbance_torque() const
+        {
+            return force_source && force_source->use_disturbance_torque;
+        }
 
         mtsFunctionRead measured_js;
         prmStateJoint m_measured_js;
@@ -219,6 +279,17 @@ protected:
     // these up (e.g. an older manager JSON that predates this).
     mtsFunctionRead m_psm_pid_configuration;
     mtsFunctionRead m_mtm_pid_configuration;
+
+    // CONFIG7: per-joint disturbance-observer residual ("error_state/
+    // measured_js"), read live from the exact same PID "Controller"
+    // interface/connection as m_psm_pid_configuration/m_mtm_pid_configuration
+    // above -- just one more function bound to an already-connected
+    // interface, no new manager JSON wiring needed (see Init()). Handed to
+    // each arm's ForceSource::Configure() so it can use this as an
+    // alternate force-estimation input -- see ForceSource's
+    // "CONFIG7" block and set_force_estimation_source() below.
+    mtsFunctionRead m_psm_pid_error_state;
+    mtsFunctionRead m_mtm_pid_error_state;
     // the write side of the same "Controller" interface -- lets
     // set_psm_disturbance_observer()/set_mtm_disturbance_observer() push a
     // read-modify-write back to PID live, without needing a Python-side
@@ -236,6 +307,13 @@ protected:
     void set_mtm_disturbance_observer(const bool & enable);
     void set_disturbance_observer(const bool & enable, const mtsFunctionRead & get_config,
                                    const mtsFunctionWrite & set_config, const std::string & arm_label);
+
+    // CONFIG7: runtime switch between raw-effort-based and disturbance-
+    // observer-based force estimation for both arms' ForceSources -- same
+    // ergonomics as set_teleop_mode (no restart needed). A no-op for
+    // either arm whose force_source wasn't configured (see
+    // ForceSource::Configure()).
+    void set_force_estimation_source(const bool & use_disturbance_torque);
 
     // gravity comp on, given body_servo_cf wrench, unlock (or lock, per
     // config) orientation -- used by release_mtm() (zero wrench, called
