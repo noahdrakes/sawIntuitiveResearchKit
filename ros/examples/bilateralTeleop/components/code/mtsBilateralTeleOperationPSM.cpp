@@ -21,8 +21,13 @@
 
 // cisst includes
 #include <cisstMultiTask/mtsManagerLocal.h>
+// PID_PROFILE: cmnDataJSON<mtsPIDConfiguration>::DeSerializeText, same
+// generic (de)serializer mtsPID::Configure(filename) itself uses for the
+// "pid" array in these JSON files
+#include <cisstCommon/cmnDataFunctionsJSON.h>
 
 #include <algorithm>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -385,10 +390,8 @@ void mtsBilateralTeleOperationPSM::Configure(const Json::Value & jsonConfig)
         mArmMTM.add_force_source(std::move(source));
     }
 
-    jsonValue = jsonConfig["mtm_torque_gain"];
-    if (!jsonValue.empty()) {
-        m_mtm_torque_gain = jsonValue.asDouble();
-    }
+    // "mtm_torque_gain" is no longer read here -- wrist torque is hardcoded
+    // off in RunCartesianTeleop() itself, independent of any JSON value
 
     jsonValue = jsonConfig["mtm_force_gain"];
     if (!jsonValue.empty()) {
@@ -398,6 +401,25 @@ void mtsBilateralTeleOperationPSM::Configure(const Json::Value & jsonConfig)
     jsonValue = jsonConfig["psm_force_scale"];
     if (!jsonValue.empty()) {
         m_psm_force_scale = jsonValue.asDouble();
+    }
+
+    // PID_PROFILE: four explicit file paths, not resolved relative to any
+    // base dir (unlike contact_detection's model paths below) -- give
+    // absolute paths, e.g. under sawIntuitiveResearchKit/share/pid/
+    jsonValue = jsonConfig["pid_profiles"];
+    if (!jsonValue.empty()) {
+        load_pid_profile(jsonValue["psm_default"].asString(), m_psm_pid_config_default, "PSM default");
+        load_pid_profile(jsonValue["psm_bilateral"].asString(), m_psm_pid_config_bilateral, "PSM bilateral");
+        load_pid_profile(jsonValue["mtm_default"].asString(), m_mtm_pid_config_default, "MTM default");
+        load_pid_profile(jsonValue["mtm_bilateral"].asString(), m_mtm_pid_config_bilateral, "MTM bilateral");
+        m_pid_profiles_loaded = !m_psm_pid_config_default.empty() && !m_psm_pid_config_bilateral.empty()
+            && !m_mtm_pid_config_default.empty() && !m_mtm_pid_config_bilateral.empty();
+        if (!m_pid_profiles_loaded) {
+            std::cerr << "mtsBilateralTeleOperationPSM [" << this->GetName()
+                      << "]: pid_profiles: not all four profiles loaded successfully -- "
+                      << "dynamic PID switching disabled, staying on whatever PID was configured with at startup"
+                      << std::endl;
+        }
     }
 
     jsonValue = jsonConfig["contact_detection"];
@@ -474,6 +496,10 @@ void mtsBilateralTeleOperationPSM::print_configuration_summary(void) const
     print_disturbance_observer_status(std::cout, m_psm_pid_configuration);
     std::cout << "    MTM: ";
     print_disturbance_observer_status(std::cout, m_mtm_pid_configuration);
+    // PID_PROFILE
+    std::cout << "  pid_profile:          "
+              << (m_using_bilateral_pid_profile ? "bilateral" : "default")
+              << (m_pid_profiles_loaded ? "" : "  (NOT LOADED -- see \"pid_profiles\" config)") << "\n";
     // CONFIG7
     std::cout << "  force_estimation_source:\n"
               << "    PSM: " << (mArmPSM.is_using_disturbance_torque() ? "disturbance_observer" : "raw_effort") << "\n"
@@ -507,6 +533,50 @@ void mtsBilateralTeleOperationPSM::set_disturbance_observer(const bool & enable,
     // look like a command had no effect until a second, redundant call).
     std::cout << arm_label << " disturbance_observer -> ";
     print_disturbance_observer_status(std::cout, config);
+}
+
+// PID_PROFILE
+void mtsBilateralTeleOperationPSM::load_pid_profile(const std::string & filename, mtsPIDConfiguration & config,
+                                                       const std::string & label)
+{
+    if (filename.empty()) {
+        return;
+    }
+
+    std::ifstream json_stream(filename.c_str());
+    Json::Value json_config;
+    Json::Reader json_reader;
+    if (!json_stream.is_open() || !json_reader.parse(json_stream, json_config)) {
+        std::cerr << "mtsBilateralTeleOperationPSM [" << this->GetName() << "]: pid_profiles: failed to load "
+                  << label << " PID profile from \"" << filename << "\"" << std::endl;
+        return;
+    }
+
+    const auto jsonPID = json_config["pid"];
+    if (jsonPID.isNull()) {
+        std::cerr << "mtsBilateralTeleOperationPSM [" << this->GetName() << "]: pid_profiles: no \"pid\" array in \""
+                  << filename << "\" (" << label << ")" << std::endl;
+        return;
+    }
+    cmnDataJSON<mtsPIDConfiguration>::DeSerializeText(config, jsonPID);
+}
+
+void mtsBilateralTeleOperationPSM::set_pid_profile(bool use_bilateral)
+{
+    if (!m_pid_profiles_loaded || use_bilateral == m_using_bilateral_pid_profile) {
+        return;
+    }
+
+    if (m_psm_pid_configure.IsValid()) {
+        m_psm_pid_configure(use_bilateral ? m_psm_pid_config_bilateral : m_psm_pid_config_default);
+    }
+    if (m_mtm_pid_configure.IsValid()) {
+        m_mtm_pid_configure(use_bilateral ? m_mtm_pid_config_bilateral : m_mtm_pid_config_default);
+    }
+    m_using_bilateral_pid_profile = use_bilateral;
+
+    std::cout << "mtsBilateralTeleOperationPSM [" << this->GetName() << "]: pid_profile -> "
+              << (use_bilateral ? "bilateral" : "default") << std::endl;
 }
 
 void mtsBilateralTeleOperationPSM::set_psm_disturbance_observer(const bool & enable)
@@ -546,6 +616,20 @@ void mtsBilateralTeleOperationPSM::set_teleop_mode(const std::string & mode)
 
     // see print_configuration_summary()
     print_configuration_summary();
+}
+
+// PID_PROFILE
+void mtsBilateralTeleOperationPSM::Run(void)
+{
+    mtsTeleOperationPSM::Run();
+
+    // "ENABLED" is the one mTeleopState value where teleoperation is
+    // actually running (RunCartesianTeleop() above is only ever called
+    // while in it) -- anything else (DISABLED, SETTING_ARMS_STATE,
+    // ALIGNING_MTM) means the robot is just holding position/aligning,
+    // not being teleoperated, hence "stationary" for this switch's
+    // purposes regardless of m_teleop_mode/contact state
+    set_pid_profile(mTeleopState.CurrentState() == "ENABLED");
 }
 
 void mtsBilateralTeleOperationPSM::RunCartesianTeleop()
@@ -628,8 +712,11 @@ void mtsBilateralTeleOperationPSM::RunCartesianTeleop()
 
     auto mtm_goal = mArmMTM.computeGoal(&mArmPSM, 1.0 / m_config.scale, m_psm_force_scale, 1.0);
 
-    // scale MTM torque goal to reduce oscillations
-    mtm_goal.Force().Ref<3>(3) = m_mtm_torque_gain * mtm_goal.Force().Ref<3>(3);
+    // wrist torque hardcoded to zero -- was previously scaled by a
+    // "mtm_torque_gain" JSON value (to reduce oscillations), but that made
+    // it silently depend on the config file always setting the gain to 0;
+    // zeroing it directly here means it's off regardless of config
+    mtm_goal.Force().Ref<3>(3).SetAll(0.0);
     mtm_goal.Force().Ref<3>(0) = m_mtm_force_gain * mtm_goal.Force().Ref<3>(0);
 
     mArmMTM.servo(mtm_goal);

@@ -206,7 +206,8 @@ protected:
     ArmMTM mArmMTM;
     ArmPSM mArmPSM;
 
-    double m_mtm_torque_gain = 0.2;
+    // wrist torque is hardcoded off in RunCartesianTeleop() itself (not
+    // gain-scaled from JSON) -- see the comment there
     double m_mtm_force_gain = 1;
 
     // beta: scales the PSM's own force in the combined F_mtm + beta*F_psm
@@ -280,6 +281,48 @@ protected:
     mtsFunctionRead m_psm_pid_configuration;
     mtsFunctionRead m_mtm_pid_configuration;
 
+    // PID_PROFILE: two full PID gain sets per arm -- "default" (passive,
+    // matches what the robot uses outside of teleoperation) and
+    // "bilateral" (tuned for active teleoperation, e.g. with the
+    // disturbance observer on) -- loaded once from JSON file paths given
+    // under "pid_profiles" in Configure(), then applied live via
+    // m_psm_pid_configure/m_mtm_pid_configure (same write already used by
+    // set_psm_disturbance_observer() above) whenever teleoperation
+    // actually starts/stops running -- see Run() and set_pid_profile().
+    mtsPIDConfiguration m_psm_pid_config_default;
+    mtsPIDConfiguration m_psm_pid_config_bilateral;
+    mtsPIDConfiguration m_mtm_pid_config_default;
+    mtsPIDConfiguration m_mtm_pid_config_bilateral;
+    bool m_pid_profiles_loaded = false;
+    // which profile is currently applied -- so set_pid_profile() only
+    // sends "configure" on an actual change, not every single cycle.
+    // PID_PROFILE: starts true (not false) on purpose -- mtsPID's own
+    // Configure() loads whatever top-level sawControllersPID-*.json each
+    // arm was started with, which is currently identical to the
+    // "bilateral" profile, not "default". Starting this flag at true
+    // guarantees the first idle Run() cycle (mTeleopState != "ENABLED")
+    // sees a mismatch against use_bilateral=false and actually pushes the
+    // default profile once at startup, instead of assuming it's already
+    // there and silently no-op'ing.
+    bool m_using_bilateral_pid_profile = true;
+
+    // reads one JSON file's "pid" array into config (same format/parser
+    // mtsPID::Configure(filename) itself uses); no-op (leaves config
+    // untouched) if filename is empty or the file can't be read/parsed --
+    // see m_pid_profiles_loaded, which gates set_pid_profile() off
+    // entirely if any of the four fail to load
+    void load_pid_profile(const std::string & filename, mtsPIDConfiguration & config,
+                           const std::string & label);
+
+    // switches both arms' live PID gains between the "default" and
+    // "bilateral" profiles above -- a no-op if profiles weren't
+    // successfully loaded, or if use_bilateral matches what's already
+    // applied. Called every cycle from Run() below with
+    // (mTeleopState.CurrentState() == "ENABLED") -- this is deliberately
+    // about whether teleoperation is actively running at all, not which
+    // teleop_mode/contact state we're in within that.
+    void set_pid_profile(bool use_bilateral);
+
     // CONFIG7: per-joint disturbance-observer residual ("error_state/
     // measured_js"), read live from the exact same PID "Controller"
     // interface/connection as m_psm_pid_configuration/m_mtm_pid_configuration
@@ -331,6 +374,12 @@ protected:
     void print_configuration_summary(void) const;
 
     void Init() override;
+
+    // PID_PROFILE: only to detect mTeleopState (inherited, protected)
+    // transitions in/out of "ENABLED" for set_pid_profile() -- calls
+    // mtsTeleOperationPSM::Run() first and changes nothing else about
+    // base-class behavior
+    void Run(void) override;
 
     void RunCartesianTeleop() override;
 };

@@ -181,6 +181,9 @@ def _connect():
         'get_mode': teleop.GetCommandRead('teleop_mode'),
         'set_psm_do': teleop.GetCommandWrite('set_psm_disturbance_observer'),
         'set_mtm_do': teleop.GetCommandWrite('set_mtm_disturbance_observer'),
+        # CONFIG7: single write, applies to both PSM and MTM force sources
+        # at once -- see mtsBilateralTeleOperationPSM::set_force_estimation_source()
+        'set_force_source': teleop.GetCommandWrite('set_force_estimation_source'),
     }
 
 
@@ -572,6 +575,32 @@ def launch():
     ttk.Label(
         do_frame,
         text='write-only -- reflects the last click, not a live PID read-back (see console for confirmation)',
+        foreground='gray',
+    ).pack(side='left', padx=10)
+
+    # -- CONFIG7: force estimation source -----------------------------------
+    # Single write for both arms at once (unlike the PSM/MTM DO checkboxes
+    # above, which are separate) -- see
+    # mtsBilateralTeleOperationPSM::set_force_estimation_source(). Toggling
+    # this independently of the DO checkboxes above is a valid but odd state
+    # (disturbance residual with the observer off is stale/meaningless) --
+    # the checkbox doesn't block that, it's just not a combination you'd
+    # normally want.
+    force_source_frame = ttk.LabelFrame(root, text='force estimation source (Config7)')
+    force_source_frame.pack(padx=10, pady=(0, 10), fill='x')
+
+    use_disturbance_torque = tk.BooleanVar(value=True)
+
+    def toggle_force_source():
+        cmds['set_force_source'].Execute(mtsBool(use_disturbance_torque.get()), MTS_NOT_BLOCKING)
+
+    ttk.Checkbutton(
+        force_source_frame, text='use disturbance-observer torque (Config7, both arms)',
+        variable=use_disturbance_torque, command=toggle_force_source,
+    ).pack(side='left', padx=10, pady=5)
+    ttk.Label(
+        force_source_frame,
+        text='off = raw measured joint effort (pre-Config7 default); write-only, see console for confirmation',
         foreground='gray',
     ).pack(side='left', padx=10)
 
