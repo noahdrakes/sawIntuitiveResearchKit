@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 CMN_IMPLEMENT_SERVICES_DERIVED_ONEARG(mtsBilateralTeleOperationPSM,
@@ -96,6 +97,11 @@ void mtsBilateralTeleOperationPSM::ForceSource::Configure(mtsBilateralTeleOperat
             jacobian_name = function_name.substr(0, slash) + "/jacobian";
         }
         interface->AddFunction(jacobian_name, jacobian, MTS_OPTIONAL);
+
+        // CONFIG7: "measured_cp" on this same interface/connection, needed
+        // to replicate body_cf_orientation_absolute's rotation on the
+        // disturbance-based wrench -- see sample() below
+        interface->AddFunction("measured_cp", measured_cp, MTS_OPTIONAL);
     }
 }
 
@@ -131,6 +137,27 @@ void mtsBilateralTeleOperationPSM::ForceSource::sample()
             vctDoubleVec wrench(6);
             wrench.ProductOf(m_jacobian_transpose_pinverse_data.PInverse(),
                               m_disturbance_js.Effort().Ref(m_jacobian.cols()));
+
+            // re-express in the "absolute" (non-rotating) frame, same as
+            // mtsIntuitiveResearchKitArm's own body/measured_cf does when
+            // body_cf_orientation_absolute is set -- without this, this
+            // wrench stays in the raw, rotating body frame even though the
+            // raw-effort measured_cf source below does not, and the two
+            // would disagree on which frame their output is in
+            if (body_cf_orientation_absolute && measured_cp.IsValid()) {
+                measured_cp(m_measured_cp);
+                if (m_measured_cp.Valid()) {
+                    vct3 relative, absolute;
+                    vctDoubleVec absolute_wrench(6);
+                    relative.Assign(wrench.Ref(3, 0));
+                    m_measured_cp.Position().Rotation().ApplyTo(relative, absolute); // force
+                    absolute_wrench.Ref(3, 0).Assign(absolute);
+                    relative.Assign(wrench.Ref(3, 3));
+                    m_measured_cp.Position().Rotation().ApplyTo(relative, absolute); // torque
+                    absolute_wrench.Ref(3, 3).Assign(absolute);
+                    wrench = absolute_wrench;
+                }
+            }
 
             m_measured_cf.Force().Assign(wrench);
             m_measured_cf.SetValid(true);
@@ -365,6 +392,15 @@ void mtsBilateralTeleOperationPSM::Init() {
         // CONFIG7
         setting_interface->AddCommandWrite(&mtsBilateralTeleOperationPSM::set_force_estimation_source,
                                         this, "set_force_estimation_source", false);
+
+        // dependency status, for the GUI to check before switching into a
+        // haptic mode that needs one of these -- see study_gui.py
+        setting_interface->AddCommandRead(&mtsBilateralTeleOperationPSM::contact_detection_configured,
+                                        this, "contact_detection_configured");
+        setting_interface->AddCommandRead(&mtsBilateralTeleOperationPSM::psm_disturbance_observer_connected,
+                                        this, "psm_disturbance_observer_connected");
+        setting_interface->AddCommandRead(&mtsBilateralTeleOperationPSM::mtm_disturbance_observer_connected,
+                                        this, "mtm_disturbance_observer_connected");
     }
 }
 
@@ -424,10 +460,28 @@ void mtsBilateralTeleOperationPSM::Configure(const Json::Value & jsonConfig)
 
     jsonValue = jsonConfig["contact_detection"];
     if (!jsonValue.empty()) {
-        m_contact_detector = std::make_unique<mtsContactDetector>();
-        m_contact_detector->Configure(jsonValue, BILATERAL_TELEOP_SHARE_DIR);
-        // no contact info yet -- start soft rather than assuming contact
-        m_in_contact = false;
+        // the contact-detection model (config.json + .onnx under
+        // "model_dir") is optional at startup -- mtsContactDetector throws
+        // on any missing/invalid path or malformed model, and an uncaught
+        // exception here would otherwise crash the whole console before it
+        // even starts. Catch it, warn, and leave m_contact_detector null --
+        // RunCartesianTeleop() already treats a null m_contact_detector as
+        // "never in contact" (falls back to the base class's control law),
+        // so "contact" teleop_mode degrades gracefully instead of being a
+        // hard requirement to start the console at all.
+        try {
+            auto detector = std::make_unique<mtsContactDetector>();
+            detector->Configure(jsonValue, BILATERAL_TELEOP_SHARE_DIR);
+            m_contact_detector = std::move(detector);
+            // no contact info yet -- start soft rather than assuming contact
+            m_in_contact = false;
+        } catch (const std::exception & e) {
+            m_contact_detector.reset();
+            std::cerr << "mtsBilateralTeleOperationPSM [" << this->GetName()
+                      << "]: contact_detection: failed to configure (" << e.what() << ") -- "
+                      << "\"contact\" teleop_mode will behave like \"unilateral\" until this is fixed"
+                      << std::endl;
+        }
     }
 
     jsonValue = jsonConfig["teleop_mode"];
@@ -597,6 +651,21 @@ void mtsBilateralTeleOperationPSM::set_force_estimation_source(const bool & use_
 
     // see print_configuration_summary()
     print_configuration_summary();
+}
+
+void mtsBilateralTeleOperationPSM::contact_detection_configured(bool & placeholder) const
+{
+    placeholder = (m_contact_detector != nullptr);
+}
+
+void mtsBilateralTeleOperationPSM::psm_disturbance_observer_connected(bool & placeholder) const
+{
+    placeholder = m_psm_pid_configuration.IsValid();
+}
+
+void mtsBilateralTeleOperationPSM::mtm_disturbance_observer_connected(bool & placeholder) const
+{
+    placeholder = m_mtm_pid_configuration.IsValid();
 }
 
 void mtsBilateralTeleOperationPSM::set_teleop_mode(const std::string & mode)

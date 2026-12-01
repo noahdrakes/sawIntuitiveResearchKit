@@ -33,11 +33,11 @@
 		"offset" : 0.0,
 		"p_deadband" : 0.0,
 		"p_gain" : 250.0,
-		"p_measured_setpoint_tolerance" : 0.20000000000000001,
-		"pid_max_output" : -1.0,
+		// "p_measured_setpoint_tolerance" : 0.20000000000000001,
+		"pid_max_output" : 3,
 		"type" : "REVOLUTE",
 		"use_disturbance_observer" : true,
-		"v_low_pass_cutoff" : 1.0
+		// "v_low_pass_cutoff" : 1.0
 	},
 	{
 		"d_gain" : 20.0,

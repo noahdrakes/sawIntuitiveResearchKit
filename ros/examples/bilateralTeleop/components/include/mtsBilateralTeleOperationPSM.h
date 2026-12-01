@@ -119,6 +119,15 @@ protected:
         vctDoubleMat m_jacobian;
         prmStateJoint m_disturbance_js;
         nmrPInverseDynamicData m_jacobian_transpose_pinverse_data;
+
+        // needed to replicate body_cf_orientation_absolute's rotation (see
+        // mtsIntuitiveResearchKitArm.cpp's own body/measured_cf computation)
+        // on this disturbance-based wrench -- without this, the DOB-based
+        // wrench stays in the raw, rotating body frame even when
+        // body_cf_orientation_absolute is set, unlike the raw-effort
+        // measured_cf source above
+        mtsFunctionRead measured_cp;
+        prmPositionCartesianGet m_measured_cp;
         // ==================== CONFIG7 end ====================
 
         mtsBilateralTeleOperationPSM* teleop;
@@ -357,6 +366,18 @@ protected:
     // either arm whose force_source wasn't configured (see
     // ForceSource::Configure()).
     void set_force_estimation_source(const bool & use_disturbance_torque);
+
+    // status getters for the GUI to check before switching into a haptic
+    // mode that depends on them -- see study_gui.py's dependency warnings.
+    // Live reads, not state-table snapshots: contact_detection_configured()
+    // reflects whatever Configure() actually managed to load (see its
+    // try/catch above), and the PID-connection getters reflect the
+    // "PSM_PID"/"MTM_PID" required interfaces' actual connection state,
+    // which is only settled after the whole system finishes connecting --
+    // a value cached at Configure() time would be wrong.
+    void contact_detection_configured(bool & placeholder) const;
+    void psm_disturbance_observer_connected(bool & placeholder) const;
+    void mtm_disturbance_observer_connected(bool & placeholder) const;
 
     // gravity comp on, given body_servo_cf wrench, unlock (or lock, per
     // config) orientation -- used by release_mtm() (zero wrench, called

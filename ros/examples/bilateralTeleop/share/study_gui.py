@@ -184,7 +184,56 @@ def _connect():
         # CONFIG7: single write, applies to both PSM and MTM force sources
         # at once -- see mtsBilateralTeleOperationPSM::set_force_estimation_source()
         'set_force_source': teleop.GetCommandWrite('set_force_estimation_source'),
+        # dependency status for _haptic_dependency_warnings() below -- live
+        # reads, not cached, since PID-connection state only settles once
+        # the whole system finishes connecting (see their C++ doc comments)
+        'get_contact_detection_configured': teleop.GetCommandRead('contact_detection_configured'),
+        'get_psm_do_connected': teleop.GetCommandRead('psm_disturbance_observer_connected'),
+        'get_mtm_do_connected': teleop.GetCommandRead('mtm_disturbance_observer_connected'),
     }
+
+
+def _read_bool(cmds, key, label):
+    try:
+        result = mtsBool()
+        cmds[key].Execute(result)
+        return bool(result.GetData())
+    except Exception as exc:
+        print(f'study_gui: could not read {label} ({exc})')
+        return None  # unknown -- treat as "don't warn", not as "missing"
+
+
+def _haptic_dependency_warnings(cmds, code):
+    """STUDY_CONDITIONS[code] -> list of warning strings for whatever that
+    condition needs but isn't actually available right now (contact
+    detection model for 'contact' mode, PID disturbance-observer wiring for
+    any condition with DO on). Empty list means nothing to warn about.
+    Read failures (None) are treated as "can't tell", not "missing" -- so a
+    binding hiccup doesn't nag on every single condition switch."""
+    teleop_mode, do_on = STUDY_CONDITIONS[code]
+    warnings = []
+
+    if teleop_mode == 'contact':
+        configured = _read_bool(cmds, 'get_contact_detection_configured', 'contact_detection_configured')
+        if configured is False:
+            warnings.append(
+                'Contact detection model not set (or failed to load) -- '
+                '"contact" mode will behave like "unilateral" until this is fixed.'
+            )
+
+    if do_on:
+        psm_connected = _read_bool(cmds, 'get_psm_do_connected', 'psm_disturbance_observer_connected')
+        mtm_connected = _read_bool(cmds, 'get_mtm_do_connected', 'mtm_disturbance_observer_connected')
+        missing = [name for name, connected in (('PSM', psm_connected), ('MTM', mtm_connected))
+                   if connected is False]
+        if missing:
+            warnings.append(
+                f'Disturbance-observer PID connection not wired for {" and ".join(missing)} -- '
+                f'DO will not actually turn on for {code} (see manager JSON: needs a connection to '
+                f'<arm>_PID\'s "Controller" interface).'
+            )
+
+    return warnings
 
 
 def _read_mode(cmds):
@@ -330,6 +379,9 @@ class TrialSession:
         if info is None or info['mode_code'] is None:
             return  # Warm-up rows have no preset mode -- pick one by hand
         teleop_mode, do_on = STUDY_CONDITIONS[info['mode_code']]
+        warnings = _haptic_dependency_warnings(self.cmds, info['mode_code'])
+        if warnings:
+            messagebox.showwarning(f'{info["mode_code"]}: dependency not available', '\n\n'.join(warnings))
         result = self.cmds['set_mode'].Execute(mtsStdString(teleop_mode), MTS_NOT_BLOCKING)
         if not result.IsOK():
             raise RuntimeError(f'set_teleop_mode({teleop_mode!r}) failed: {result}')
@@ -522,6 +574,9 @@ def launch():
 
     def set_condition(code):
         teleop_mode, do_on = STUDY_CONDITIONS[code]
+        warnings = _haptic_dependency_warnings(cmds, code)
+        if warnings:
+            messagebox.showwarning(f'{code}: dependency not available', '\n\n'.join(warnings))
         cmds['set_mode'].Execute(mtsStdString(teleop_mode), MTS_NOT_BLOCKING)
         psm_do.set(do_on)
         toggle_psm_do()
