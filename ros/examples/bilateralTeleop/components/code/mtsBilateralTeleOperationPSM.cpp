@@ -451,10 +451,15 @@ void mtsBilateralTeleOperationPSM::Configure(const Json::Value & jsonConfig)
         m_pid_profiles_loaded = !m_psm_pid_config_default.empty() && !m_psm_pid_config_bilateral.empty()
             && !m_mtm_pid_config_default.empty() && !m_mtm_pid_config_bilateral.empty();
         if (!m_pid_profiles_loaded) {
-            std::cerr << "mtsBilateralTeleOperationPSM [" << this->GetName()
-                      << "]: pid_profiles: not all four profiles loaded successfully -- "
-                      << "dynamic PID switching disabled, staying on whatever PID was configured with at startup"
-                      << std::endl;
+            // unlike contact_detection above, this is a hard requirement --
+            // load_pid_profile() already logged which specific file(s)
+            // failed and why; throwing here (uncaught) stops the whole
+            // console from starting rather than silently running without
+            // dynamic PID switching, since that's a safety-relevant gain
+            // change (bilateral vs. default), not an optional feature
+            throw std::runtime_error(
+                "mtsBilateralTeleOperationPSM [" + this->GetName() + "]: pid_profiles: "
+                "not all four profiles loaded successfully (see errors above) -- refusing to start");
         }
     }
 
